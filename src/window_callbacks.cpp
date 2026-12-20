@@ -6,6 +6,7 @@
 #include <log.h>
 #include <mcpelauncher/path_helper.h>
 #include <cstdlib>
+#include <cmath>
 #include <string>
 #include "settings.h"
 #include "util.h"
