@@ -49,6 +49,77 @@ void poll_socket(curl_socket_t sock, int timeout_ms) {
     poll(&pfd, 1, timeout_ms);
 }
 
+// Extract only non-sensitive routing metadata from JSON messages for diagnostics.
+// Never log full payloads: they contain TURN credentials, XUIDs and session data.
+static std::string summarize_json(const std::string& raw) {
+    std::string s;
+    s.reserve(raw.size());
+    for(size_t i = 0; i < raw.size(); i++) {
+        if(raw[i] == '\\' && i + 1 < raw.size()) {
+            char c = raw[++i];
+            if(c == 'n') s.push_back('\n');
+            else if(c == 'r') s.push_back('\r');
+            else if(c == 't') s.push_back('\t');
+            else s.push_back(c);
+        } else {
+            s.push_back(raw[i]);
+        }
+    }
+
+    std::string fields;
+    auto addField = [&](const std::string& value) {
+        if(value.empty() || fields.find(value) != std::string::npos)
+            return;
+        if(!fields.empty())
+            fields += ",";
+        fields += value;
+    };
+    int keyCount = 0;
+    for(size_t i = 0; i < s.size() && keyCount < 24; i++) {
+        if(s[i] != '"')
+            continue;
+        size_t keyStart = i + 1;
+        size_t p = keyStart;
+        while(p < s.size() && s[p] != '"' && s[p] != '\\' && p - keyStart < 64)
+            p++;
+        if(p >= s.size() || s[p] != '"') {
+            i = p;
+            continue;
+        }
+        std::string key = s.substr(keyStart, p - keyStart);
+        size_t q = p + 1;
+        while(q < s.size() && (s[q] == ' ' || s[q] == '\t' || s[q] == '\r' || s[q] == '\n'))
+            q++;
+        if(q >= s.size() || s[q] != ':') {
+            i = p;
+            continue;
+        }
+        keyCount++;
+        bool safeKey = key == "method" || key == "type" || key == "messageType" || key == "resourceType" ||
+                       key == "error" || key == "result" || key == "params" ||
+                       key == "sdp" || key == "candidate" || key == "netherNetId" ||
+                       key == "Username" || key == "TurnAuthServers" || key == "shoulderTaps" ||
+                       key == "From" || key == "To" || key == "Message" || key == "messageId";
+        if(safeKey)
+            addField(key);
+        bool scalarField = key == "method" || key == "type" || key == "messageType" || key == "resourceType";
+        size_t v = q + 1;
+        while(v < s.size() && (s[v] == ' ' || s[v] == '\t' || s[v] == '\r' || s[v] == '\n'))
+            v++;
+        if(scalarField && v < s.size() && s[v] == '"') {
+            size_t ve = v + 1;
+            while(ve < s.size() && s[ve] != '"' && s[ve] != '\\' && ve - v < 80)
+                ve++;
+            if(ve < s.size() && s[ve] == '"')
+                addField(key + "=" + s.substr(v + 1, ve - v - 1));
+        }
+        i = q;
+    }
+    if(fields.empty())
+        return "fields=";
+    return "fields=" + fields;
+}
+
 HttpClientWebSocket::HttpClientWebSocket(FakeJni::JLong owner) {
     HttpClientWebSocket::owner = owner;
 
@@ -154,7 +225,7 @@ void HttpClientWebSocket::connect(std::shared_ptr<FakeJni::JString> url, std::sh
                 // full message assembled
                 if(msgType & CURLWS_TEXT) {
                     std::string cont((const char*)msg.data, msg.len);
-                    Log::debug("HttpClientWebSocket", "onMessage text len=%zu preview=%.200s", cont.size(), cont.c_str());
+                    Log::debug("HttpClientWebSocket", "onMessage text len=%zu %s", cont.size(), summarize_json(cont).c_str());
                     try {
                         FakeJni::LocalFrame frame(*(FakeJni::Jvm*)jvm);
                         auto method = getClass().getMethod("(Ljava/lang/String;)V", "onMessage");
@@ -241,7 +312,7 @@ FakeJni::JBoolean HttpClientWebSocket::sendMessage(std::shared_ptr<FakeJni::JStr
         Log::error("HttpClientWebSocket", "sendMessage failed: rc=%d (%s) sent=%zu len=%zu", (int)rc, curl_easy_strerror(rc), sent, data.size());
         return false;
     }
-    Log::debug("HttpClientWebSocket", "sendMessage sent len=%zu", sent);
+    Log::debug("HttpClientWebSocket", "sendMessage sent len=%zu %s", sent, summarize_json(data).c_str());
 #else
     (void)data;
 #endif

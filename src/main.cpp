@@ -42,8 +42,9 @@
 #include <properties/property.h>
 #include <fstream>
 #include "glad/glad.h"
-// For getpid
+// For getpid / getenv
 #include <unistd.h>
+#include <cstdlib>
 #include <simpleipc/client/service_client.h>
 #include <daemon_utils/auto_shutdown_service.h>
 #include "settings.h"
@@ -573,14 +574,38 @@ Hardware	: Qualcomm Technologies, Inc MSM8998
             Log::warn("V8", "Couldn't apply v8-flags %s to the game", v8Flags.get().data());
         }
     }
-    if(webrtcdebug.get()) {
-        void (*LogToDebug)(int servity) = (decltype(LogToDebug))linker::dlsym(handle, "_ZN3rtc10LogMessage10LogToDebugENS_15LoggingSeverityE");
+    if(webrtcdebug.get() || getenv("MCPELAUNCHER_WEBRTC_DEBUG")) {
+        void (*LogToDebug)(int servity) = nullptr;
+        const char* logToDebugSymbols[] = {
+            "_ZN6webrtc10LogMessage10LogToDebugENS_15LoggingSeverityE",
+            "_ZN3rtc10LogMessage10LogToDebugENS_15LoggingSeverityE"
+        };
+        for(auto name : logToDebugSymbols) {
+            if((LogToDebug = (decltype(LogToDebug))linker::dlsym(handle, name))) {
+                Log::info("WebRTC", "Using %s for WebRTC debug logging", name);
+                break;
+            }
+        }
         if(LogToDebug) {
             LogToDebug(0);
+        } else {
+            Log::warn("WebRTC", "WebRTC LogToDebug symbol not found");
         }
-        void (*SetLogToStderr)(bool on) = (decltype(SetLogToStderr))linker::dlsym(handle, "_ZN3rtc10LogMessage14SetLogToStderrEb");
+        void (*SetLogToStderr)(bool on) = nullptr;
+        const char* setLogToStderrSymbols[] = {
+            "_ZN6webrtc10LogMessage14SetLogToStderrEb",
+            "_ZN3rtc10LogMessage14SetLogToStderrEb"
+        };
+        for(auto name : setLogToStderrSymbols) {
+            if((SetLogToStderr = (decltype(SetLogToStderr))linker::dlsym(handle, name))) {
+                Log::info("WebRTC", "Using %s for WebRTC stderr logging", name);
+                break;
+            }
+        }
         if(SetLogToStderr) {
             SetLogToStderr(true);
+        } else {
+            Log::warn("WebRTC", "WebRTC SetLogToStderr symbol not found");
         }
     }
     bool (*isAndroidTrial)() = (decltype(isAndroidTrial))linker::dlsym(handle, "Java_com_mojang_minecraftpe_MainActivity_isAndroidTrial");
