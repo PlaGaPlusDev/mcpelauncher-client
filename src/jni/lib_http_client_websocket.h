@@ -5,6 +5,7 @@
 #include <utility>
 #include <jnivm/bytebuffer.h>
 #include <curl/curl.h>
+#include <atomic>
 
 class HttpClientWebSocket : public FakeJni::JObject {
     FakeJni::JLong owner = 0;
@@ -23,7 +24,7 @@ private:
     void* curl;
     std::mutex curlMu;
     void* jvm;
-    bool connected = false;
+    std::atomic<bool> connected{false};
     struct curl_slist* header = nullptr;
     void sendOpened();
     void sendClosed();

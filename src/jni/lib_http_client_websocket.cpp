@@ -5,6 +5,8 @@
 #include <thread>
 #include <unistd.h>
 #include <poll.h>
+#include <exception>
+#include <string>
 
 #if defined(CURLWS_TEXT) && defined(CURLWS_BINARY)
 #define ENABLE_WEBSOCKETS
@@ -24,6 +26,9 @@ typedef struct {
 } ws_msg;
 
 void ws_append(ws_msg* m, const void* src, size_t n) {
+    if(n == 0) {
+        return;
+    }
     if(m->len + n > m->cap) {
         size_t newcap = (m->len + n) * 2;
         m->data = (char*)realloc(m->data, newcap);
@@ -34,6 +39,9 @@ void ws_append(ws_msg* m, const void* src, size_t n) {
 }
 
 void poll_socket(curl_socket_t sock, int timeout_ms) {
+    if(sock == CURL_SOCKET_BAD) {
+        return;
+    }
     struct pollfd pfd = {
         .fd = sock,
         .events = POLLIN | POLLERR | POLLHUP};
@@ -53,35 +61,49 @@ HttpClientWebSocket::HttpClientWebSocket(FakeJni::JLong owner) {
 }
 HttpClientWebSocket::~HttpClientWebSocket() {
 #ifdef ENABLE_WEBSOCKETS
+    connected = false;
     curl_slist_free_all(header);
     curl_easy_cleanup(curl);
 #endif
 }
 
 void HttpClientWebSocket::connect(std::shared_ptr<FakeJni::JString> url, std::shared_ptr<FakeJni::JString> wst) {
-#ifndef NDEBUG
-    Log::trace("HttpClientWebSocket", "connect called, url: %s, wst: %s", url->asStdString().c_str(), wst->asStdString().c_str());
-#endif
-    std::thread([=]() {
+    std::string urlStr = url->asStdString();
+    std::string wstStr = wst->asStdString();
+    Log::debug("HttpClientWebSocket", "connect called, url: %s, wst: %s", urlStr.c_str(), wstStr.c_str());
+    std::thread([this, urlStr, wstStr]() {
 #ifdef ENABLE_WEBSOCKETS
-        curl_easy_setopt(curl, CURLOPT_URL, url->asStdString().c_str());
-        header = curl_slist_append(header, ("Sec-WebSocket-Protocol: " + wst->asStdString()).data());
+        char errbuf[CURL_ERROR_SIZE] = {0};
+        curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
+        curl_easy_setopt(curl, CURLOPT_URL, urlStr.c_str());
+        // WebSocket upgrades over HTTP/2 are not supported by libcurl 8.0.x
+        curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 30L);
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+        header = curl_slist_append(header, ("Sec-WebSocket-Protocol: " + wstStr).c_str());
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, header);
         auto ret = curl_easy_perform(curl);
         if(ret == CURLE_OK) {
+            Log::debug("HttpClientWebSocket", "websocket connection established");
             sendOpened();
 
             ws_msg msg = {0};
+            int msgType = 0;
+            bool msgActive = false;
 
-            while(connected) {
+            while(connected.load()) {
                 char buf[512];
-                size_t n;
-                CURL_WS_META_CONST struct curl_ws_frame* meta;
+                size_t n = 0;
+                CURL_WS_META_CONST struct curl_ws_frame* meta = nullptr;
 
                 curlMu.lock();
                 CURLcode rc = curl_ws_recv(curl, buf, sizeof(buf), &n, &meta);
-                curl_socket_t sock;
-                curl_easy_getinfo(curl, CURLINFO_ACTIVESOCKET, &sock);
+                curl_socket_t sock = CURL_SOCKET_BAD;
+                if(rc == CURLE_AGAIN) {
+                    curl_easy_getinfo(curl, CURLINFO_ACTIVESOCKET, &sock);
+                }
+                int flags = meta ? meta->flags : 0;
+                curl_off_t bytesleft = meta ? meta->bytesleft : 0;
                 curlMu.unlock();
 
                 if(rc == CURLE_AGAIN) {
@@ -90,42 +112,81 @@ void HttpClientWebSocket::connect(std::shared_ptr<FakeJni::JString> url, std::sh
                 }
 
                 if(rc != CURLE_OK) {
+                    Log::debug("HttpClientWebSocket", "recv loop ended: %d (%s)", (int)rc, curl_easy_strerror(rc));
                     break;
                 }
 
-                if(meta->flags & CURLWS_CLOSE) {
+                if(!meta) {
+                    continue;
+                }
+
+                if(flags & CURLWS_CLOSE) {
+                    Log::debug("HttpClientWebSocket", "received CLOSE frame");
                     break;
                 }
 
-                if(meta->flags & CURLWS_PING) {
-                    curlMu.lock();
-                    curl_ws_send(curl, buf, n, NULL, 0, CURLWS_PONG);
-                    curlMu.unlock();
+                if(flags & CURLWS_PING) {
+                    // libcurl replies to complete PING frames automatically in non-raw mode
+                    continue;
+                }
+
+                if(flags & CURLWS_PONG) {
+                    continue;
+                }
+
+                int frameType = flags & (CURLWS_TEXT | CURLWS_BINARY);
+                if(frameType && !msgActive) {
+                    msgType = frameType;
+                    msgActive = true;
+                }
+
+                if(!msgActive) {
+                    // Ignore continuation payloads that did not start with a text/binary frame
                     continue;
                 }
 
                 ws_append(&msg, buf, n);
 
-                if(meta->bytesleft == 0 && !(meta->flags & CURLWS_CONT)) {
-                    // full message assembled
-                    if(meta->flags & CURLWS_TEXT) {
-                        std::string cont((const char*)msg.data, msg.len);
-#ifndef NDEBUG
-                        Log::trace("HttpClientWebSocket", "Got message: %s", cont.c_str());
-#endif
+                if(bytesleft != 0 || (flags & CURLWS_CONT)) {
+                    continue;
+                }
+
+                // full message assembled
+                if(msgType & CURLWS_TEXT) {
+                    std::string cont((const char*)msg.data, msg.len);
+                    Log::debug("HttpClientWebSocket", "onMessage text len=%zu preview=%.200s", cont.size(), cont.c_str());
+                    try {
                         FakeJni::LocalFrame frame(*(FakeJni::Jvm*)jvm);
                         auto method = getClass().getMethod("(Ljava/lang/String;)V", "onMessage");
-                        method->invoke(frame.getJniEnv(), this, frame.getJniEnv().createLocalReference(std::make_shared<FakeJni::JString>(cont)));
-                    } else if(meta->flags & CURLWS_BINARY) {
-#ifndef NDEBUG
-                        Log::trace("HttpClientWebSocket", "Got binary message");
-#endif
+                        if(method) {
+                            method->invoke(frame.getJniEnv(), this, frame.getJniEnv().createLocalReference(std::make_shared<FakeJni::JString>(cont)));
+                        } else {
+                            Log::error("HttpClientWebSocket", "onMessage method not found");
+                        }
+                    } catch(std::exception const& e) {
+                        Log::error("HttpClientWebSocket", "Exception in onMessage: %s", e.what());
+                    } catch(...) {
+                        Log::error("HttpClientWebSocket", "Unknown exception in onMessage");
+                    }
+                } else if(msgType & CURLWS_BINARY) {
+                    Log::debug("HttpClientWebSocket", "onBinaryMessage len=%zu", msg.len);
+                    try {
                         FakeJni::LocalFrame frame(*(FakeJni::Jvm*)jvm);
                         auto method = getClass().getMethod("(Ljava/nio/ByteBuffer;)V", "onBinaryMessage");
-                        method->invoke(frame.getJniEnv(), this, frame.getJniEnv().createLocalReference(std::make_shared<jnivm::ByteBuffer>(msg.data, msg.len)));
+                        if(method) {
+                            method->invoke(frame.getJniEnv(), this, frame.getJniEnv().createLocalReference(std::make_shared<jnivm::ByteBuffer>(msg.data, msg.len)));
+                        } else {
+                            Log::error("HttpClientWebSocket", "onBinaryMessage method not found");
+                        }
+                    } catch(std::exception const& e) {
+                        Log::error("HttpClientWebSocket", "Exception in onBinaryMessage: %s", e.what());
+                    } catch(...) {
+                        Log::error("HttpClientWebSocket", "Unknown exception in onBinaryMessage");
                     }
-                    msg.len = 0;  // reuse buffer
                 }
+                msg.len = 0;  // reuse buffer
+                msgType = 0;
+                msgActive = false;
             }
 
             if(msg.data) {
@@ -136,11 +197,21 @@ void HttpClientWebSocket::connect(std::shared_ptr<FakeJni::JString> url, std::sh
             }
             sendClosed();
         } else {
-            Log::error("HTTPClientWebSocket", "websocket connection closed with an error");
+            Log::error("HTTPClientWebSocket", "websocket connection failed: %d (%s) %s", (int)ret, curl_easy_strerror(ret), errbuf);
             connected = false;
-            FakeJni::LocalFrame frame(*(FakeJni::Jvm*)jvm);
-            auto method = getClass().getMethod("()V", "onFailure");
-            method->invoke(frame.getJniEnv(), this);
+            try {
+                FakeJni::LocalFrame frame(*(FakeJni::Jvm*)jvm);
+                auto method = getClass().getMethod("()V", "onFailure");
+                if(method) {
+                    method->invoke(frame.getJniEnv(), this);
+                } else {
+                    Log::error("HttpClientWebSocket", "onFailure method not found");
+                }
+            } catch(std::exception const& e) {
+                Log::error("HttpClientWebSocket", "Exception in onFailure: %s", e.what());
+            } catch(...) {
+                Log::error("HttpClientWebSocket", "Unknown exception in onFailure");
+            }
         }
 #else
         Log::error("HTTPClientWebSocket", "Missing curl websocket support");
@@ -150,75 +221,101 @@ void HttpClientWebSocket::connect(std::shared_ptr<FakeJni::JString> url, std::sh
 }
 
 void HttpClientWebSocket::addHeader(std::shared_ptr<FakeJni::JString> name, std::shared_ptr<FakeJni::JString> value) {
-#ifndef NDEBUG
-    Log::trace("HttpClientWebSocket", "addHeader called, name: %s, value: %s", name->asStdString().c_str(), value->asStdString().c_str());
-#endif
-    header = curl_slist_append(header, (name->asStdString() + ": " + value->asStdString()).c_str());
+    std::string nameStr = name->asStdString();
+    Log::debug("HttpClientWebSocket", "addHeader called, name: %s", nameStr.c_str());
+    header = curl_slist_append(header, (nameStr + ": " + value->asStdString()).c_str());
 }
 
 FakeJni::JBoolean HttpClientWebSocket::sendMessage(std::shared_ptr<FakeJni::JString> msg) {
-#ifndef NDEBUG
-    Log::trace("HttpClientWebSocket", "sendMessage called, message: %s", msg->asStdString().c_str());
-#endif
-#ifdef ENABLE_WEBSOCKETS
-    if(!connected) {
+    std::string data = msg->asStdString();
+    if(!connected.load()) {
+        Log::debug("HttpClientWebSocket", "sendMessage ignored (not connected), len=%zu", data.size());
         return false;
     }
+#ifdef ENABLE_WEBSOCKETS
     size_t sent = 0;
     curlMu.lock();
-    curl_ws_send(curl, msg->asStdString().c_str(), msg->asStdString().length(), &sent, 0, CURLWS_TEXT);
+    CURLcode rc = curl_ws_send(curl, data.data(), data.size(), &sent, 0, CURLWS_TEXT);
     curlMu.unlock();
+    if(rc != CURLE_OK || sent != data.size()) {
+        Log::error("HttpClientWebSocket", "sendMessage failed: rc=%d (%s) sent=%zu len=%zu", (int)rc, curl_easy_strerror(rc), sent, data.size());
+        return false;
+    }
+    Log::debug("HttpClientWebSocket", "sendMessage sent len=%zu", sent);
+#else
+    (void)data;
 #endif
     return true;
 }
 
 FakeJni::JBoolean HttpClientWebSocket::sendBinaryMessage(std::shared_ptr<jnivm::ByteBuffer> msg) {
-#ifndef NDEBUG
-    Log::trace("HttpClientWebSocket", "sendBinaryMessage called");
-#endif
-#ifdef ENABLE_WEBSOCKETS
-    if(!connected) {
+    if(!connected.load()) {
+        Log::debug("HttpClientWebSocket", "sendBinaryMessage ignored (not connected), len=%zu", (size_t)msg->capacity);
         return false;
     }
+#ifdef ENABLE_WEBSOCKETS
     size_t sent = 0;
     curlMu.lock();
-    curl_ws_send(curl, msg->buffer, msg->capacity, &sent, 0, CURLWS_BINARY);
+    CURLcode rc = curl_ws_send(curl, msg->buffer, msg->capacity, &sent, 0, CURLWS_BINARY);
     curlMu.unlock();
+    if(rc != CURLE_OK || sent != (size_t)msg->capacity) {
+        Log::error("HttpClientWebSocket", "sendBinaryMessage failed: rc=%d (%s) sent=%zu len=%zu", (int)rc, curl_easy_strerror(rc), sent, (size_t)msg->capacity);
+        return false;
+    }
+    Log::debug("HttpClientWebSocket", "sendBinaryMessage sent len=%zu", sent);
 #endif
     return true;
 }
 
 void HttpClientWebSocket::disconnect(int id) {
-#ifndef NDEBUG
-    Log::trace("HttpClientWebSocket", "disconnect called, id: %d", id);
-#endif
+    Log::debug("HttpClientWebSocket", "disconnect called, id: %d", id);
 #ifdef ENABLE_WEBSOCKETS
     connected = false;
-    size_t sent;
+    size_t sent = 0;
     curlMu.lock();
     curl_ws_send(curl, "", 0, &sent, 0, CURLWS_CLOSE);
     curlMu.unlock();
+#else
+    (void)id;
 #endif
 }
 
 void HttpClientWebSocket::sendOpened() {
-    if(!connected) {
-#ifndef NDEBUG
-        Log::trace("HttpClientWebSocket", "Sending onOpen");
-#endif
-        FakeJni::LocalFrame frame(*(FakeJni::Jvm*)jvm);
-        auto method = getClass().getMethod("()V", "onOpen");
-        method->invoke(frame.getJniEnv(), this);
-        connected = true;
+    bool expected = false;
+    // Mark connected before invoking onOpen: the callback may synchronously
+    // send the initial JSON-RPC handshake from inside onOpen().
+    if(connected.compare_exchange_strong(expected, true)) {
+        Log::debug("HttpClientWebSocket", "Sending onOpen");
+        try {
+            FakeJni::LocalFrame frame(*(FakeJni::Jvm*)jvm);
+            auto method = getClass().getMethod("()V", "onOpen");
+            if(method) {
+                method->invoke(frame.getJniEnv(), this);
+            } else {
+                Log::error("HttpClientWebSocket", "onOpen method not found");
+            }
+        } catch(std::exception const& e) {
+            Log::error("HttpClientWebSocket", "Exception in onOpen: %s", e.what());
+        } catch(...) {
+            Log::error("HttpClientWebSocket", "Unknown exception in onOpen");
+        }
     }
 }
 
 void HttpClientWebSocket::sendClosed() {
-#ifndef NDEBUG
-    Log::trace("HttpClientWebSocket", "Sending onClose");
-#endif
+    Log::debug("HttpClientWebSocket", "Sending onClose");
     connected = false;
-    FakeJni::LocalFrame frame(*(FakeJni::Jvm*)jvm);
-    auto method = getClass().getMethod("(I)V", "onClose");
-    method->invoke(frame.getJniEnv(), this, 0);
+    try {
+        FakeJni::LocalFrame frame(*(FakeJni::Jvm*)jvm);
+        auto method = getClass().getMethod("(I)V", "onClose");
+        if(method) {
+            method->invoke(frame.getJniEnv(), this, 0);
+        } else {
+            Log::error("HttpClientWebSocket", "onClose method not found");
+        }
+    } catch(std::exception const& e) {
+        Log::error("HttpClientWebSocket", "Exception in onClose: %s", e.what());
+    } catch(...) {
+        Log::error("HttpClientWebSocket", "Unknown exception in onClose");
+    }
 }
