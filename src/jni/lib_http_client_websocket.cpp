@@ -54,16 +54,39 @@ void poll_socket(curl_socket_t sock, int timeout_ms) {
 static std::string summarize_json(const std::string& raw) {
     std::string s;
     s.reserve(raw.size());
+    auto hexVal = [](char c) -> int {
+        if(c >= '0' && c <= '9') return c - '0';
+        if(c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if(c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
     for(size_t i = 0; i < raw.size(); i++) {
-        if(raw[i] == '\\' && i + 1 < raw.size()) {
-            char c = raw[++i];
-            if(c == 'n') s.push_back('\n');
-            else if(c == 'r') s.push_back('\r');
-            else if(c == 't') s.push_back('\t');
-            else s.push_back(c);
-        } else {
+        if(raw[i] != '\\' || i + 1 >= raw.size()) {
             s.push_back(raw[i]);
+            continue;
         }
+        char c = raw[++i];
+        if(c == 'u' && i + 4 < raw.size()) {
+            int v = 0;
+            bool ok = true;
+            for(size_t j = 1; j <= 4; j++) {
+                int h = hexVal(raw[i + j]);
+                if(h < 0) { ok = false; break; }
+                v = (v << 4) | h;
+            }
+            if(ok) {
+                i += 4;
+                if(v >= 0x20 && v < 0x7f)
+                    s.push_back((char)v);
+                else
+                    s.push_back('?');
+                continue;
+            }
+        }
+        if(c == 'n') s.push_back('\n');
+        else if(c == 'r') s.push_back('\r');
+        else if(c == 't') s.push_back('\t');
+        else s.push_back(c);
     }
 
     std::string fields;
@@ -75,7 +98,7 @@ static std::string summarize_json(const std::string& raw) {
         fields += value;
     };
     int keyCount = 0;
-    for(size_t i = 0; i < s.size() && keyCount < 24; i++) {
+    for(size_t i = 0; i < s.size() && keyCount < 48; i++) {
         if(s[i] != '"')
             continue;
         size_t keyStart = i + 1;
@@ -95,23 +118,27 @@ static std::string summarize_json(const std::string& raw) {
             continue;
         }
         keyCount++;
-        bool safeKey = key == "method" || key == "type" || key == "messageType" || key == "resourceType" ||
-                       key == "error" || key == "result" || key == "params" ||
-                       key == "sdp" || key == "candidate" || key == "netherNetId" ||
-                       key == "Username" || key == "TurnAuthServers" || key == "shoulderTaps" ||
-                       key == "From" || key == "To" || key == "Message" || key == "messageId";
-        if(safeKey)
-            addField(key);
-        bool scalarField = key == "method" || key == "type" || key == "messageType" || key == "resourceType";
+        addField("k:" + key);
+        bool scalarField = key == "method" || key == "type" || key == "messageType" ||
+                           key == "signalType" || key == "sdpType" || key == "kind" ||
+                           key == "resourceType" || key == "result" || key == "error" ||
+                           key == "errorCode" || key == "status" || key == "reason" ||
+                           key == "connectionType" || key == "negotiationType";
         size_t v = q + 1;
         while(v < s.size() && (s[v] == ' ' || s[v] == '\t' || s[v] == '\r' || s[v] == '\n'))
             v++;
         if(scalarField && v < s.size() && s[v] == '"') {
             size_t ve = v + 1;
-            while(ve < s.size() && s[ve] != '"' && s[ve] != '\\' && ve - v < 80)
+            while(ve < s.size() && s[ve] != '"' && s[ve] != '\\' && ve - v < 64)
                 ve++;
             if(ve < s.size() && s[ve] == '"')
                 addField(key + "=" + s.substr(v + 1, ve - v - 1));
+        } else if(scalarField && v < s.size() && (s[v] == '-' || (s[v] >= '0' && s[v] <= '9'))) {
+            size_t ve = v + 1;
+            while(ve < s.size() && s[ve] >= '0' && s[ve] <= '9' && ve - v < 16)
+                ve++;
+            if(ve < s.size() && (s[ve] == ',' || s[ve] == '}' || s[ve] == ' ' || s[ve] == '\n'))
+                addField(key + "=" + s.substr(v, ve - v));
         }
         i = q;
     }
@@ -124,6 +151,7 @@ HttpClientWebSocket::HttpClientWebSocket(FakeJni::JLong owner) {
     HttpClientWebSocket::owner = owner;
 
 #ifdef ENABLE_WEBSOCKETS
+    Log::debug("HttpClientWebSocket", "using libcurl %s", LIBCURL_VERSION);
     curl = curl_easy_init();
     curl_easy_setopt(curl, CURLOPT_CONNECT_ONLY, 2L);
 #endif
