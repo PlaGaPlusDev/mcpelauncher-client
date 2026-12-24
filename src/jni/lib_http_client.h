@@ -60,6 +60,7 @@ private:
     std::vector<ResponseHeader> headers;
     std::vector<char> body;
     std::string method;
+    std::string urlForLog;
     FakeJni::JLong call_handle;
 
     size_t write_callback_old(char *ptr, size_t size, size_t nmemb);

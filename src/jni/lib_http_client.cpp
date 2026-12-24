@@ -39,11 +39,28 @@ std::shared_ptr<HttpClientRequest> HttpClientRequest::createClientRequest() {
     return std::make_shared<HttpClientRequest>();
 }
 
+static std::string sanitize_url_for_log(const std::string& url) {
+    // Keep scheme://host/path only; drop query string, fragment and userinfo.
+    size_t end = url.find_first_of("?#");
+    std::string out = end == std::string::npos ? url : url.substr(0, end);
+    size_t scheme = out.find("://");
+    if(scheme != std::string::npos) {
+        size_t hostStart = scheme + 3;
+        size_t slash = out.find('/', hostStart);
+        size_t at = out.find('@', hostStart);
+        if(at != std::string::npos && (slash == std::string::npos || at < slash)) {
+            out.erase(hostStart, at - hostStart + 1);
+        }
+    }
+    if(out.size() > 200)
+        out.resize(200);
+    return out;
+}
+
 void HttpClientRequest::setHttpUrl(std::shared_ptr<FakeJni::JString> url) {
-#ifndef NDEBUG
-    Log::trace("HttpClient", "URL: %s", url->asStdString().c_str());
-#endif
-    curl_easy_setopt(curl, CURLOPT_URL, url->asStdString().c_str());
+    std::string urlStr = url->asStdString();
+    urlForLog = sanitize_url_for_log(urlStr);
+    curl_easy_setopt(curl, CURLOPT_URL, urlStr.c_str());
 }
 
 void HttpClientRequest::setHttpMethodAndBody(std::shared_ptr<FakeJni::JString> method,
@@ -161,12 +178,11 @@ void HttpClientRequest::doRequestAsync(FakeJni::JLong sourceCall) {
             }
             FakeJni::LocalFrame frame;
             if(ret == CURLE_OK) {
-#ifndef NDEBUG
-                Log::trace("HttpClient", "Response: code: %ld", response_code);
-#endif
-                auto method = getClass().getMethod("(JLcom/xbox/httpclient/HttpClientResponse;)V", "OnRequestCompleted");
-                method->invoke(frame.getJniEnv(), this, sourceCall, frame.getJniEnv().createLocalReference(std::make_shared<HttpClientResponse>(sourceCall, response_code, response, headers)));
+                Log::debug("HttpClient", "%s %s -> HTTP %ld (%zu bytes)", this->method.c_str(), urlForLog.c_str(), response_code, response.size());
+                auto completedMethod = getClass().getMethod("(JLcom/xbox/httpclient/HttpClientResponse;)V", "OnRequestCompleted");
+                completedMethod->invoke(frame.getJniEnv(), this, sourceCall, frame.getJniEnv().createLocalReference(std::make_shared<HttpClientResponse>(sourceCall, response_code, response, headers)));
             } else {
+                Log::error("HttpClient", "%s %s failed: %d (%s)", this->method.c_str(), urlForLog.c_str(), (int)ret, curl_easy_strerror(ret));
                 // Detect if https://github.com/microsoft/libHttpClient/commit/bea2069547e6d480342476cf328b651584e2ada5 is compiled into the binary
                 if(NetworkObserver::getDescriptor()->getMethod("(Ljava/lang/String;)V", "Log")) {
                     auto method = getClass().getMethod("(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V", "OnRequestFailed");
