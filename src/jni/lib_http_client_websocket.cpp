@@ -301,14 +301,10 @@ void HttpClientWebSocket::connect(std::shared_ptr<FakeJni::JString> url, std::sh
                 }
 
                 int frameType = flags & (CURLWS_TEXT | CURLWS_BINARY);
-                if(frameType) {
-                    if(msgActive) {
-                        // A fresh TEXT/BINARY frame while a partial message is buffered
-                        // means the previous message was abandoned; drop it instead of
-                        // concatenating unrelated payloads forever.
-                        Log::debug("HttpClientWebSocket", "discarding stale partial message (%zu bytes)", msg.len);
-                        msg.len = 0;
-                    }
+                if(frameType && !msgActive) {
+                    // libcurl 8.0.1 can report TEXT again on continuation frames of a
+                    // fragmented message (without CURLWS_CONT on the first frame), so do
+                    // not reset msg while a JSON message is still incomplete.
                     msgType = frameType;
                     msgActive = true;
                 }
