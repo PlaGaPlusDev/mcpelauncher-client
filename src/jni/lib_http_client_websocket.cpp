@@ -38,6 +38,47 @@ void ws_append(ws_msg* m, const void* src, size_t n) {
     m->len += n;
 }
 
+// libcurl 8.0.1 does not expose FIN/CURLWS_CONT on the first frame of a
+// fragmented text message, so a partial JSON-RPC message can look complete.
+// Check structural JSON completeness before dispatching text frames.
+static bool ws_json_complete(const ws_msg* m) {
+    bool started = false;
+    bool inString = false;
+    bool escape = false;
+    int depth = 0;
+    for(size_t i = 0; i < m->len; i++) {
+        char c = m->data[i];
+        if(!started) {
+            if(c == ' ' || c == '\t' || c == '\r' || c == '\n')
+                continue;
+            if(c != '{' && c != '[')
+                return true;
+            started = true;
+            depth = 1;
+            continue;
+        }
+        if(inString) {
+            if(escape)
+                escape = false;
+            else if(c == '\\')
+                escape = true;
+            else if(c == '"')
+                inString = false;
+            continue;
+        }
+        if(c == '"') {
+            inString = true;
+        } else if(c == '{' || c == '[') {
+            depth++;
+        } else if(c == '}' || c == ']') {
+            depth--;
+            if(depth <= 0)
+                return true;
+        }
+    }
+    return false;
+}
+
 void poll_socket(curl_socket_t sock, int timeout_ms) {
     if(sock == CURL_SOCKET_BAD) {
         return;
@@ -247,6 +288,9 @@ void HttpClientWebSocket::connect(std::shared_ptr<FakeJni::JString> url, std::sh
                 ws_append(&msg, buf, n);
 
                 if(bytesleft != 0 || (flags & CURLWS_CONT)) {
+                    continue;
+                }
+                if(msgType == CURLWS_TEXT && !ws_json_complete(&msg)) {
                     continue;
                 }
 
