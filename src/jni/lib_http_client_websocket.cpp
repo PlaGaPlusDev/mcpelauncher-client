@@ -19,6 +19,11 @@
 #endif
 #endif
 
+static long long ws_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 typedef struct {
     char* data;
     size_t len;
@@ -230,8 +235,22 @@ void HttpClientWebSocket::connect(std::shared_ptr<FakeJni::JString> url, std::sh
             ws_msg msg = {0};
             int msgType = 0;
             bool msgActive = false;
+            pingSentMs.store(0);
+            lastInboundMs.store(ws_now_ms());
 
             while(connected.load()) {
+                // The signaling server can leave the TCP connection half-open: sends
+                // succeed locally but nothing arrives anymore (no FIN/RST for ~18 min).
+                // Detect a missing Pong to System_Ping and force a reconnect via onClose.
+                long long pingAt = pingSentMs.load();
+                if(pingAt > 0) {
+                    long long now = ws_now_ms();
+                    if(now - pingAt > 15000 && lastInboundMs.load() < pingAt) {
+                        Log::error("HttpClientWebSocket", "ping timeout: no response for %lld ms, closing websocket", now - pingAt);
+                        break;
+                    }
+                }
+
                 char buf[512];
                 size_t n = 0;
                 CURL_WS_META_CONST struct curl_ws_frame* meta = nullptr;
@@ -259,6 +278,13 @@ void HttpClientWebSocket::connect(std::shared_ptr<FakeJni::JString> url, std::sh
                 if(!meta) {
                     continue;
                 }
+                if(n > 0) {
+                    lastInboundMs.store(ws_now_ms());
+                } else if(!(flags & CURLWS_CLOSE)) {
+                    // libcurl returns CURLE_OK with n=0 and stale metadata when a
+                    // frame header is split across reads; do not treat it as a frame.
+                    continue;
+                }
 
                 if(flags & CURLWS_CLOSE) {
                     Log::debug("HttpClientWebSocket", "received CLOSE frame");
@@ -275,7 +301,14 @@ void HttpClientWebSocket::connect(std::shared_ptr<FakeJni::JString> url, std::sh
                 }
 
                 int frameType = flags & (CURLWS_TEXT | CURLWS_BINARY);
-                if(frameType && !msgActive) {
+                if(frameType) {
+                    if(msgActive) {
+                        // A fresh TEXT/BINARY frame while a partial message is buffered
+                        // means the previous message was abandoned; drop it instead of
+                        // concatenating unrelated payloads forever.
+                        Log::debug("HttpClientWebSocket", "discarding stale partial message (%zu bytes)", msg.len);
+                        msg.len = 0;
+                    }
                     msgType = frameType;
                     msgActive = true;
                 }
@@ -383,6 +416,9 @@ FakeJni::JBoolean HttpClientWebSocket::sendMessage(std::shared_ptr<FakeJni::JStr
     if(rc != CURLE_OK || sent != data.size()) {
         Log::error("HttpClientWebSocket", "sendMessage failed: rc=%d (%s) sent=%zu len=%zu", (int)rc, curl_easy_strerror(rc), sent, data.size());
         return false;
+    }
+    if(data.find("System_Ping_v1_0") != std::string::npos) {
+        pingSentMs.store(ws_now_ms());
     }
     Log::debug("HttpClientWebSocket", "sendMessage sent len=%zu %s", sent, summarize_json(data).c_str());
 #else
